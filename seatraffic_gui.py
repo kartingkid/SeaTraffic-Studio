@@ -28,12 +28,14 @@ import threading
 import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import ttk, filedialog, messagebox, simpledialog, colorchooser
+from pathlib import Path
 
 import seatraffic_core as core
 import seatraffic_workspace as ws
 import seatraffic_route_editor as route_editor
 import seatraffic_deploy as dep
 import seatraffic_simulator as sim
+import seatraffic_regions as regions
 
 try:
     import tkintermapview
@@ -675,7 +677,9 @@ class OSMDialog(tk.Toplevel):
         self.bbox = tk.StringVar(value='49,-11,61.5,2')
         self.bbox_entry = ttk.Entry(body, textvariable=self.bbox, width=30, state='disabled')
         self.bbox_entry.grid(row=2, column=1, sticky='w')
-        self.cache = core.APP_DIR / 'routes.osm'
+        self.cache = regions.cache_path(self.region.get())
+        self.new_region = tk.BooleanVar(value=False)
+        ttk.Checkbutton(body, text='Create a new saved region (instead of adding to active region)', variable=self.new_region).grid(row=7,column=0,columnspan=2,sticky='w')
         self.offline = tk.BooleanVar(value=False)
         self.off_cb = ttk.Checkbutton(body, text='Re-use the last download instead of querying the server',
                                       variable=self.offline)
@@ -689,7 +693,7 @@ class OSMDialog(tk.Toplevel):
         self.pb.grid(row=5, column=0, columnspan=2, sticky='ew')
         bar = ttk.Frame(body)
         bar.grid(row=6, column=0, columnspan=2, sticky='e', pady=(14, 0))
-        ttk.Button(bar, text='Close', command=self.destroy).pack(side='right', padx=(8, 0))
+        ttk.Button(bar, text='Close', command=lambda: None if self.busy else self.destroy()).pack(side='right', padx=(8, 0))
         self.go = ttk.Button(bar, text='Download and add routes', style='Accent.TButton', command=self.start)
         self.go.pack(side='right')
         self.on_region()
@@ -699,6 +703,9 @@ class OSMDialog(tk.Toplevel):
         r = self.region.get()
         self.desc.configure(text=self.DESCRIPTIONS.get(r, ''))
         self.bbox_entry.configure(state='normal' if r == 'custom' else 'disabled')
+        self.offline.set(False)
+        self.cache = regions.cache_path(r)
+        self.off_cb.state(['!disabled'] if r == 'custom' or self.cache.exists() else ['disabled'])
 
     def say(self, msg):
         try:
@@ -721,7 +728,14 @@ class OSMDialog(tk.Toplevel):
                 messagebox.showerror(APP_NAME, 'Enter the box as four numbers: south,west,north,east', parent=self)
                 return
         core.APP_DIR.mkdir(parents=True, exist_ok=True)
-        region, offline, osm_file = self.region.get(), self.offline.get(), str(self.cache)
+        region, offline = self.region.get(), self.offline.get()
+        self.cache = regions.cache_path(region,bbox)
+        osm_file = str(self.cache)
+        if offline and not self.cache.is_file():
+            messagebox.showerror(APP_NAME,'No cached download for this region / bounding box.',parent=self); return
+        self.create_region = self.new_region.get()
+        self.download_region = region
+        self.protocol('WM_DELETE_WINDOW', lambda: None)
         self.busy = True
         self.go.state(['disabled'])
         self.pb.start(12)
@@ -751,6 +765,17 @@ class OSMDialog(tk.Toplevel):
                     routes, datadate, stats = val
                     self.finish()
                     new = [core.Route(t, n, pts) for t, n, pts in routes]
+                    if self.create_region:
+                        try:
+                            if (self.app.dirty or (self.app.routes and not regions.active())) and not self.app.cmd_save(): return
+                            name = simpledialog.askstring(APP_NAME,'New region name:',initialvalue=self.download_region,parent=self)
+                            if not name: return
+                            db = regions.create(name,new,core.DEFAULT_HEADER+['# OSM region: '+self.download_region, '# OSM data date: '+str(datadate)])
+                            regions.switch(db)
+                            self.app.load_path(str(ws.ROOT/'routes.txt'))
+                            self.say('Created region: '+name)
+                        except Exception as e: self.say('FAILED: '+str(e))
+                        return
                     added, skipped = self.app.add_routes(new, 'OpenStreetMap')
                     self.say('Added %d routes (%d already present or too short).' % (len(added), skipped))
                     return
@@ -762,6 +787,7 @@ class OSMDialog(tk.Toplevel):
 
     def finish(self):
         self.busy = False
+        self.protocol('WM_DELETE_WINDOW', self.destroy)
         try:
             self.pb.stop()
             self.go.state(['!disabled'])
@@ -1340,6 +1366,7 @@ class App(tk.Tk):
         self.build_menu()
         self.build_header()
         self.build_toolbar()
+        self.build_installed_indicator()
         self.build_body()
         self.build_statusbar()
         self.bind_shortcuts()
@@ -1348,7 +1375,8 @@ class App(tk.Tk):
         self.after(250, self.watch_map_view)
         last = str(ws.ROOT / 'routes.txt')
         if last and os.path.isfile(last):
-            self.after(250, lambda: self.load_path(last))
+            self.load_path(last)
+        self.refresh_installed_region()
 
     def place_sash(self):
         try:
@@ -1361,6 +1389,7 @@ class App(tk.Tk):
     def build_menu(self):
         m = tk.Menu(self)
         f = tk.Menu(m, tearoff=0)
+        f.add_command(label='Regional manager...', command=self.region_dialog)
         f.add_command(label='Open routes.txt...', accelerator='Ctrl+O', command=self.cmd_open)
         f.add_command(label='Save', accelerator='Ctrl+S', command=self.cmd_save)
         f.add_command(label='Save As...', accelerator='Ctrl+Shift+S', command=lambda: self.cmd_save(True))
@@ -1368,7 +1397,7 @@ class App(tk.Tk):
         f.add_command(label='Import TXT / KMZ / KML...', accelerator='Ctrl+I', command=self.cmd_import)
         f.add_command(label='Export TXT / KMZ / KML...', accelerator='Ctrl+E', command=self.cmd_export)
         f.add_command(label='Deploy / Install...', command=self.deploy_workspace)
-        f.add_command(label='Deployment history / Restore...', command=lambda: dep.restore_dialog(self))
+        f.add_command(label='XP deployment history / Recovery...', command=lambda: dep.restore_dialog(self))
         f.add_command(label='Import vessel resources...', command=self.import_vessel_resources)
         f.add_command(label='Vessel catalogue...', command=lambda: dep.catalogue(self))
         f.add_command(label='Import plugin workspace...', command=self.import_workspace)
@@ -1409,6 +1438,7 @@ class App(tk.Tk):
             b = ttk.Button(tb, text=text, command=cmd, style=style)
             b.pack(side='left', padx=(0, 4))
             return b
+        btn('Change region...', self.region_dialog)
         btn('Open', self.cmd_open)
         btn('Save', self.cmd_save, 'Accent.TButton')
         ttk.Separator(tb, orient='vertical').pack(side='left', fill='y', padx=8)
@@ -1428,7 +1458,32 @@ class App(tk.Tk):
         btn('Settings', self.edit_route_settings)
         ttk.Separator(tb, orient='vertical').pack(side='left', fill='y', padx=8)
         btn('Assignments', self.edit_assignments)
-        btn('Deploy', self.deploy_workspace)
+        self.deploy_btn = btn('Deploy workspace', self.deploy_workspace)
+
+    def build_installed_indicator(self):
+        self.installed_var = tk.StringVar(value='XP installed region: checking...')
+        self.installed_path_var = tk.StringVar()
+        bar = ttk.Frame(self, padding=(10, 2, 10, 4))
+        bar.pack(fill='x')
+        ttk.Label(bar, textvariable=self.installed_var,
+                  font=('TkDefaultFont', 10, 'bold')).pack(anchor='w')
+        ttk.Label(bar, textvariable=self.installed_path_var,
+                  style='Muted.TLabel', wraplength=1050).pack(anchor='w')
+
+    def refresh_installed_region(self, folder=None):
+        # Read only: never import or change the active Studio workspace.
+        target = Path(folder) if folder is not None else Path.home() / 'X-Plane 12/Resources/plugins/SeaTraffic'
+        try:
+            target = target.resolve()
+            dep.target_check(target)
+            if not (target / 'routes.txt').is_file():
+                name = 'No routes.txt found'
+            else:
+                name = dep.region_description(target)
+        except (OSError, ValueError, RuntimeError):
+            name = 'Plugin configuration unavailable'
+        self.installed_var.set('XP installed region (on disk): ' + name)
+        self.installed_path_var.set('Inspected folder: ' + str(target))
 
     def build_body(self):
         self.paned = ttk.PanedWindow(self, orient='horizontal')
@@ -1439,6 +1494,8 @@ class App(tk.Tk):
         self.paned.add(right, weight=72)
 
         # ---- left: route list
+        self.region_var = tk.StringVar(value="No region loaded")
+        ttk.Label(left, textvariable=self.region_var, font=("TkDefaultFont", 12, "bold"), wraplength=350).pack(anchor="w", pady=(0, 6))
         top = ttk.Frame(left)
         top.pack(fill='x', pady=(0, 6))
         self.q_var = tk.StringVar()
@@ -1561,7 +1618,13 @@ class App(tk.Tk):
         self.dirty = flag
         name = os.path.basename(self.path) if self.path else 'untitled'
         self.file_var.set('%s%s' % (self.path or 'Unsaved project', '  (unsaved changes)' if flag else ''))
-        self.title('%s%s - %s' % ('*' if flag else '', name, APP_NAME))
+        self.update_region_display()
+
+    def update_region_display(self):
+        name = regions.label_for(core.metadata(self.header, 'database_id'))
+        self.title('%s%s - %s' % ('*' if self.dirty else '', name, APP_NAME))
+        self.region_var.set('%s — %s routes%s' % (name, format(len(self.routes), ','), ' (unsaved)' if self.dirty else ''))
+        self.deploy_btn.configure(text='Deploy '+name)
 
     def selected_routes(self):
         by = {str(r.uid): r for r in self.routes}
@@ -1595,6 +1658,7 @@ class App(tk.Tk):
                 'name': lambda r: r.name.lower(), 'pts': lambda r: len(r.points), 'km': lambda r: r.length_m()}
         rows.sort(key=keys[self.sort_col], reverse=self.sort_rev)
         self.visible = rows
+        self.update_region_display()
         self._overview_index = [(r, *overview_geometry(r.points)) for r in rows if len(r.points) >= 2]
         self.tree.delete(*self.tree.get_children())
         for r in rows:
@@ -1979,6 +2043,7 @@ class App(tk.Tk):
         progress.update_idletasks()
         result = None
         try:
+            if regions.active(): regions.snapshot()
             result = ws.import_config(source)
             if not self.load_path(str(ws.ROOT / 'routes.txt')):
                 raise RuntimeError('Files imported and verified, but route display could not be reloaded.')
@@ -2035,13 +2100,22 @@ class App(tk.Tk):
             self.nb.select(self.vessel_tab)
 
     def deploy_workspace(self):
+        if self.draw_mode:
+            messagebox.showinfo(APP_NAME, 'Finish drawing before deployment.', parent=self); return
+        if self.dirty and not messagebox.askyesno(APP_NAME, 'Save the displayed workspace and deploy it?', parent=self): return
         if not self.cmd_save(): return
         try:
+            h, saved, warnings = core.read_routes_file(ws.ROOT/'routes.txt')
+            if warnings or core.metadata(h, 'database_id') != core.metadata(self.header, 'database_id') or [(r.route_id,r.name,r.type,r.points) for r in saved] != [(r.route_id,r.name,r.type,r.points) for r in self.routes]:
+                # Compare canonical serialisations as coordinates may be rounded on save.
+                if warnings or core.format_routes_txt(saved,h) != core.format_routes_txt(self.routes,self.header):
+                    raise ValueError('Displayed routes do not match saved workspace. Reload before deployment.')
             files = dep.plan()
             folder = filedialog.askdirectory(parent=self, title='Select installed SeaTraffic plugin', initialdir=os.path.expanduser('~/X-Plane 12/Resources/plugins/SeaTraffic'))
             if not folder: return
-            if not messagebox.askyesno(APP_NAME, 'Deploy %d files to:\n%s\nClose X-Plane before continuing. Existing files will be backed up. Plugin executable is not changed.' % (len(files), folder), parent=self): return
+            if not messagebox.askyesno(APP_NAME, 'Deploy %s (%d routes, %d files) to:\n%s\n\nCurrently installed: %s\nClose X-Plane before continuing. Existing files will be backed up. Plugin executable is not changed.' % (regions.label(), len(self.routes), len(files), folder, dep.region_description(Path(folder))), parent=self): return
             backup = dep.deploy(folder, files)
+            self.refresh_installed_region(folder)
             messagebox.showinfo(APP_NAME, 'Deployment verified. Backup: '+str(backup), parent=self)
         except Exception as e: messagebox.showerror(APP_NAME, str(e), parent=self)
 
@@ -2102,6 +2176,55 @@ class App(tk.Tk):
             messagebox.showerror(APP_NAME, 'Workspace validation failed:\n%s\n\n%s' % (folder, e), parent=self)
         finally:
             self.config(cursor='')
+
+    def region_dialog(self):
+        if self.draw_mode:
+            messagebox.showinfo(APP_NAME, 'Finish drawing before switching regions.', parent=self); return
+        if self.dirty and not self.cmd_save(): return
+        if self.routes and not regions.active() and not self.cmd_save(): return
+        d = tk.Toplevel(self); d.title('Regional manager'); d.transient(self); d.grab_set()
+        body = ttk.Frame(d, padding=14); body.pack(fill='both', expand=True)
+        ttk.Label(body, text='Active: '+regions.label()).pack(anchor='w')
+        tree = ttk.Treeview(body, columns=('name','id'), show='headings', height=7)
+        tree.heading('name', text='Region'); tree.heading('id', text='Database ID')
+        tree.column('name', width=180); tree.column('id', width=300); tree.pack(fill='both', expand=True)
+        def refresh():
+            tree.delete(*tree.get_children())
+            for db, name in regions.names().items():
+                tree.insert('', 'end', iid=db, values=(name,db))
+        def guard(fn):
+            try: fn()
+            except Exception as e: messagebox.showerror(APP_NAME,str(e),parent=d)
+        def register_current():
+            if not self.cmd_save(): return
+            name = simpledialog.askstring(APP_NAME,'Name for current workspace:',parent=d)
+            if not name: return
+            db = regions.active()
+            if db in regions.names():
+                p = regions.folder(db)/'region.json'
+                import json
+                tmp = p.with_suffix('.tmp'); tmp.write_text(json.dumps({'name':name})); os.replace(tmp,p)
+            else: regions.snapshot(name)
+            self.set_dirty(False); refresh()
+        def open_selected():
+            selected = tree.selection()
+            if not selected: return
+            regions.switch(selected[0])
+            self.q_var.set(''); self.type_var.set(ALL_TYPES)
+            self._overview_pending = None
+            for m in self.maps:
+                if m is not None:
+                    m.delete_all_path(); m.delete_all_marker(); m._studio_routes = []
+            if not self.load_path(str(ws.ROOT/'routes.txt')): raise RuntimeError('Region switched; restart Studio to reload it.')
+            d.destroy()
+        def import_region():
+            p = filedialog.askdirectory(parent=d,title='Select regional configuration folder')
+            if not p: return
+            name = simpledialog.askstring(APP_NAME,'Region name:',parent=d)
+            if name: regions.register(Path(p),name); refresh()
+        for text, fn in [('Name / register current',register_current),('Import saved region',import_region),('Open selected region',open_selected)]:
+            ttk.Button(body,text=text,command=lambda fn=fn:guard(fn)).pack(side='left',padx=3,pady=8)
+        refresh()
 
     def cmd_open(self):
         if not self.confirm_discard():
@@ -2215,7 +2338,8 @@ class App(tk.Tk):
                 notes.append('%s: %s' % (os.path.basename(f), e))
                 continue
             if not self.routes and not self.header and header:
-                self.header = header
+                self.header = [h for h in header if not h.strip().startswith(('# database_id=', '# next_route_id='))]
+                for r in routes: r.route_id = ''
             else:
                 # Imported routes receive new IDs in the destination database.
                 for r in routes:
@@ -2291,7 +2415,8 @@ class App(tk.Tk):
 
     def cmd_lanes(self):
         try:
-            LanesDialog(self)
+            dlg = LanesDialog(self)
+            dlg.wait_visibility(); dlg.grab_set()
         except ImportError as e:
             messagebox.showerror(APP_NAME, 'seatraffic_lanes.py must be in the same folder as this program.\n\n%s' % e, parent=self)
 

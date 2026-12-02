@@ -218,3 +218,7 @@ venv/
 /structure.txt
 /model_deveolpment_structure.txt
 /Instruction_gui.txt
+
+/regions/
+
+/__pycache__/

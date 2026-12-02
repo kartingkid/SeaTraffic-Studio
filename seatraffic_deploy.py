@@ -118,7 +118,7 @@ def apply_state(root, source, state):
 
 def record(backup, target, before, after, status):
     p=backup/'manifest.json'; tmp=p.with_suffix('.tmp')
-    tmp.write_text(json.dumps(dict(version=1,target=str(target),before=before,after=after,status=status),indent=2),encoding='utf-8'); os.replace(tmp,p)
+    tmp.write_text(json.dumps(dict(version=1,target=str(target),before=before,after=after,status=status,backup_region=region_description(backup)),indent=2),encoding='utf-8'); os.replace(tmp,p)
 
 def target_check(target):
     target=Path(target).resolve()
@@ -141,10 +141,22 @@ def transaction(target, source, after, prefix='Deployment-'):
         raise RuntimeError(f'Operation failed; original files restored. Backup: {backup}. {error}') from error
     return backup
 
+def region_description(root):
+    import seatraffic_regions as regions
+    try:
+        db = regions.database_id(root)
+        return regions.label_for(db) if db else "Unknown region"
+    except (OSError, ValueError):
+        return "Unknown region"
+
+def region_prefix(root):
+    name = re.sub(r"[^A-Za-z0-9_-]+", "-", region_description(root)).strip("-_")
+    return (name[:80] or "Unknown-region") + "-"
+
 def deploy(target, files):
     target=target_check(target)
     after={str(p):digest(managed(ws.ROOT,p)) for p in files}
-    return transaction(target,ws.ROOT,after)
+    return transaction(target,ws.ROOT,after,region_prefix(target))
 
 def read_manifest(backup):
     m=json.loads((backup/'manifest.json').read_text(encoding='utf-8'))
@@ -156,18 +168,22 @@ def restore(backup):
     backup=Path(backup).resolve(); m=read_manifest(backup); target=target_check(m['target'])
     verify_state(backup,m['before'])
     if m['status']=='complete': verify_state(target,m['after'])
-    return transaction(target,backup,m['before'],'Restore-')
+    return transaction(target,backup,m['before'],region_prefix(target))
 
 def restore_dialog(app):
     root=ws.ROOT.parent/'backups'
-    d=tk.Toplevel(app); d.title('Deployment history / restore'); d.transient(app); d.grab_set()
+    d=tk.Toplevel(app); d.title('XP deployment history / recovery'); d.transient(app); d.grab_set()
     tree=ttk.Treeview(d,columns=('target','status'),show='tree headings',height=12)
-    tree.heading('#0',text='Backup'); tree.heading('target',text='Destination'); tree.heading('status',text='Status'); tree.column('#0',width=270); tree.column('target',width=550); tree.column('status',width=110); tree.pack(fill='both',expand=True,padx=10,pady=10)
+    tree.heading('#0',text='Backup'); tree.heading('target',text='Destination'); tree.heading('status',text='Status'); tree.column('#0',width=400); tree.column('target',width=550); tree.column('status',width=110); tree.pack(fill='both',expand=True,padx=10,pady=10)
     choices={}
-    for b in sorted(root.glob('*'),reverse=True):
-        if not b.is_dir(): continue
+    for b in sorted(root.glob('*'),key=lambda p:p.stat().st_mtime,reverse=True):
+        if not b.is_dir() or b.name.startswith(('RegionSnapshot-', 'RegionSwitch-')): continue
         try:
-            m=read_manifest(b); i=tree.insert('','end',text=b.name,values=(m['target'],m['status'])); choices[i]=b
+            m=read_manifest(b)
+            try: target_check(m['target'])
+            except ValueError: continue
+            name=m.get('backup_region') or region_description(b)
+            i=tree.insert('','end',text=name+' | '+b.name,values=(m['target'],m['status'])); choices[i]=b
         except Exception:
             if (b/'deployment.txt').is_file(): tree.insert('','end',text=b.name,values=('Legacy backup','Not verified'))
     def run():
@@ -176,11 +192,13 @@ def restore_dialog(app):
         b=choices[sel[0]]
         try:
             m=read_manifest(b)
-            if not messagebox.askyesno('Restore deployment','Close X-Plane first. Restore files to:\n'+m['target']+'\nCurrent files will be backed up. Workspace and binary are untouched. Continue?',parent=d): return
-            recovery=restore(b); messagebox.showinfo('Restore','Restore verified. Recovery backup: '+str(recovery),parent=d); d.destroy()
+            if not messagebox.askyesno('Restore deployment','Restore '+(m.get('backup_region') or region_description(b))+' over '+region_description(Path(m['target']))+'?\n\nDestination:\n'+m['target']+'\n\nClose X-Plane first. Current files will be backed up. Studio workspace and binary are untouched.',parent=d): return
+            recovery=restore(b)
+            app.refresh_installed_region(m['target'])
+            messagebox.showinfo('Restore XP configuration','Restore verified. Recovery backup: '+str(recovery),parent=d); d.destroy()
         except Exception as e: messagebox.showerror('Restore',str(e),parent=d)
     ttk.Label(d,text='Restore the latest matching deployment. Older or externally modified installations are refused. Legacy backups are listed but not restorable.').pack(padx=10)
-    ttk.Button(d,text='Restore selected backup',command=run).pack(pady=5)
+    ttk.Button(d,text='Restore XP configuration',command=run).pack(pady=5)
     ttk.Button(d,text='Close',command=d.destroy).pack(pady=5)
 
 def atomic_copy(src,dst):
