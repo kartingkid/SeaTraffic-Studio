@@ -124,7 +124,9 @@ def open_simulator(app,route,map_class,tiles):
     for r in terminals:
         i=int(r['waypoint_index'])-1
         if 0<=i<len(route.points): m.set_marker(*route.points[i],text=r['terminal_name'],marker_color_circle='green')
-    s,w,n,e=route.bounds(); pad=max(.001,(n-s)*.08,(e-w)*.08); m.fit_bounding_box((n+pad,w-pad),(s-pad,e+pad))
+    from seatraffic_map_bounds import fit_route_bounds
+    s,w,n,e=route.bounds()
+    fit_route_bounds(m, s, w, n, e, minimum=.001)
     ttk.Label(win,text='© OpenStreetMap contributors | Approximate runtime preview; not collision detection.').pack(anchor='e')
     running=False; job=None; last=time.monotonic(); hull=None; marker=None; journey=None
     def draw():

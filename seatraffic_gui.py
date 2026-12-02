@@ -55,7 +55,7 @@ NAVY, ACCENT, BG, PANEL = '#14213d', '#2a6fdb', '#eef1f6', '#ffffff'
 TEXT, MUTED, LINE = '#1d2433', '#6b7790', '#d5dbe6'
 OSM_TILES = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png'
 SAT_TILES = 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'
-MAX_OVERVIEW = 400          # routes drawn when nothing is selected
+MAX_OVERVIEW = 400          # maximum route overlays in overview mode
 ALL_TYPES = 'All types'
 
 
@@ -100,6 +100,8 @@ def overview_candidates(index, view, limit=MAX_OVERVIEW):
         if c < left or a > right or d < top or b > bottom:
             continue
         best = math.inf
+        best_point = None
+
         for (x, y), (xx, yy) in zip(xy, xy[1:]):
             dx, dy = xx-x, yy-y
             lo, hi = 0.0, 1.0
@@ -118,11 +120,59 @@ def overview_candidates(index, view, limit=MAX_OVERVIEW):
             if lo <= hi:
                 den = dx*dx + dy*dy
                 t = max(lo, min(hi, ((cx-x)*dx+(cy-y)*dy)/den)) if den else lo
-                best = min(best, (x+t*dx-cx)**2+(y+t*dy-cy)**2)
-        if math.isfinite(best):
-            hits.append((best, route))
+                px = x + t*dx
+                py = y + t*dy
+                distance = (px-cx)**2 + (py-cy)**2
+
+                if distance < best:
+                    best = distance
+                    best_point = (px, py)
+
+        if best_point is not None:
+            hits.append((best, route, best_point))
+
     hits.sort(key=lambda item: item[0])
-    return [r for _, r in hits[:limit]], len(hits)
+    total = len(hits)
+
+    if not hits:
+        return [], 0
+
+    # Distribute routes over occupied viewport cells.
+    # Unused capacity is automatically redistributed.
+    grid_size = 8
+
+    width = max(right-left, 1e-12)
+    height = max(bottom-top, 1e-12)
+
+    cells = {}
+
+    for distance, route, (px, py) in hits:
+        gx = max(0, min(
+            grid_size-1,
+            int((px-left)/width*grid_size)
+        ))
+
+        gy = max(0, min(
+            grid_size-1,
+            int((py-top)/height*grid_size)
+        ))
+
+        cells.setdefault((gx, gy), []).append(route)
+
+    # Round-robin across occupied geographical cells.
+    # The unrestricted result also uses this ordering,
+    # allowing the list and map to share one scan.
+    ordered = []
+    depth = 0
+
+    while len(ordered) < total:
+        for routes in cells.values():
+            if depth < len(routes):
+                ordered.append(routes[depth])
+
+        depth += 1
+
+    return ordered[:limit], total
 
 
 def open_external(path):
@@ -1351,6 +1401,14 @@ class App(tk.Tk):
         self.visible = []
         self._overview_index = []
         self._overview_pending = None
+        self._filtered_routes = []
+        self._area_routes = []
+        self._area_list_key = None
+        self._geo_cache = None
+        self._last_browse_map = None
+        self._active_map_widget = None
+        self._route_lengths = {}
+        self.scope_var = tk.StringVar(value='Visible map area')
         self.sort_col, self.sort_rev = 'name', False
         self.draw_mode, self.draw_pts = False, []
         self.maps = []
@@ -1508,6 +1566,21 @@ class App(tk.Tk):
                           values=[ALL_TYPES] + core.TYPE_TOKENS)
         cb.pack(fill='x', pady=(0, 6))
         cb.bind('<<ComboboxSelected>>', lambda e: self.refresh_tree())
+
+        ttk.Label(left, text='Show routes',
+                  style='Muted.TLabel').pack(anchor='w')
+
+        scope = ttk.Combobox(
+            left,
+            textvariable=self.scope_var,
+            state='readonly',
+            values=('Visible map area', 'All routes')
+        )
+
+        scope.pack(fill='x', pady=(0, 6))
+        scope.bind('<<ComboboxSelected>>',
+                   lambda e: self.change_route_scope())
+
         wrap = ttk.Frame(left)
         wrap.pack(fill='both', expand=True)
         self.tree = ttk.Treeview(wrap, columns=('type', 'name', 'pts', 'km'), show='headings', selectmode='extended')
@@ -1564,6 +1637,45 @@ class App(tk.Tk):
         if self.nb.select() == str(self.vessel_tab):
             self.vessel_tab.sync_route()
             self.after_idle(self.vessel_tab.place_sash)
+            return
+
+        try:
+            idx = self.nb.index(self.nb.select())
+        except tk.TclError:
+            return
+
+        if idx >= len(self.maps):
+            return
+
+        m = self.maps[idx]
+
+        if m is None:
+            return
+
+        previous = self._active_map_widget
+
+        if previous is not None and previous is not m:
+            position = previous.get_position()
+            zoom = previous.zoom
+
+            # Avoid unnecessary redraw of the old
+            # route overlays during repositioning.
+            m.delete_all_path()
+            m.delete_all_marker()
+
+            m.set_zoom(zoom)
+            m.set_position(*position)
+
+        self._active_map_widget = m
+        self._last_browse_map = m
+
+        # Changing imagery must not refit the selection.
+        self._preserve_map_view = m
+
+        self._area_list_key = None
+        self._overview_pending = None
+        m._studio_view = None
+
         self.schedule_maps()
 
     def add_map_tab(self, title, tiles, credit):
@@ -1649,32 +1761,239 @@ class App(tk.Tk):
         self.sort_col = col
         self.refresh_tree()
 
-    def refresh_tree(self, select_uids=None):
-        self._refresh_job = None
-        keep = {str(u) for u in select_uids} if select_uids is not None else set(self.tree.selection())
-        q, tf = self.q_var.get().strip().lower(), self.type_var.get()
-        rows = [r for r in self.routes if (tf == ALL_TYPES or r.type == tf) and (not q or q in r.name.lower() or q in (r.route_id or '').lower())]
-        keys = {'type': lambda r: (core.TYPE_TOKENS.index(r.type) if r.type in core.TYPE_TOKENS else 99, r.name.lower()),
-                'name': lambda r: r.name.lower(), 'pts': lambda r: len(r.points), 'km': lambda r: r.length_m()}
-        rows.sort(key=keys[self.sort_col], reverse=self.sort_rev)
+    def area_mode(self):
+        return self.scope_var.get() == 'Visible map area'
+
+    def browsing_map(self):
+        try:
+            idx = self.nb.index(self.nb.select())
+            if idx < len(self.maps):
+                m = self.maps[idx]
+                if m is not None:
+                    self._last_browse_map = m
+                    return m
+        except tk.TclError:
+            pass
+
+        return self._last_browse_map
+
+    def change_route_scope(self):
+        self._area_list_key = None
+        self._overview_pending = None
+
+        # Do not retain hidden bulk selections.
+        self.tree.selection_remove(
+            *self.tree.selection()
+        )
+
+        m = self.browsing_map()
+
+        if m is not None:
+            self._preserve_map_view = m
+            m._studio_view = None
+
+        self.refresh_tree(select_uids=[])
+
+    def geographical_scan(self, m):
+        view = self.map_view(m)
+        key = (id(self._overview_index), view)
+
+        cached = self._geo_cache
+
+        if cached is None or cached[0] != key:
+            hits, total = overview_candidates(
+                self._overview_index,
+                view,
+                limit=None
+            )
+
+            self._geo_cache = (key, hits, total)
+
+        return self._geo_cache[1:]
+
+    def area_list(self, m):
+        if m is None:
+            return list(self._filtered_routes)
+
+        # No rendering limit for the working list.
+        hits, total = self.geographical_scan(m)
+
+        ids = {r.uid for r in hits}
+
+        # Retain the existing Treeview sort order.
+        return [
+            r for r in self._filtered_routes
+            if r.uid in ids
+        ]
+
+    def populate_route_list(self, rows, keep):
         self.visible = rows
-        self.update_region_display()
-        self._overview_index = [(r, *overview_geometry(r.points)) for r in rows if len(r.points) >= 2]
-        self.tree.delete(*self.tree.get_children())
-        for r in rows:
-            self.tree.insert('', 'end', iid=str(r.uid), tags=(r.type,),
-                             values=(r.type, r.name, len(r.points), '%.1f' % (r.length_m() / 1000.0)))
-        sel = [i for i in keep if self.tree.exists(i)]
-        if sel:
-            self.tree.selection_set(sel)
-            self.tree.see(sel[0])
+
+        old_ids = tuple(self.tree.get_children())
+        new_ids = tuple(str(r.uid) for r in rows)
+
+        if old_ids != new_ids:
+            if old_ids:
+                self.tree.delete(*old_ids)
+
+            for r in rows:
+                self.tree.insert(
+                    '', 'end',
+                    iid=str(r.uid),
+                    tags=(r.type,),
+                    values=(
+                        r.type,
+                        r.name,
+                        len(r.points),
+                        '%.1f' % (
+                            self._route_lengths[r.uid] / 1000.0
+                        )
+                    )
+                )
+        else:
+            # Geometry or route names may have been edited.
+            for r in rows:
+                self.tree.item(
+                    str(r.uid),
+                    tags=(r.type,),
+                    values=(
+                        r.type,
+                        r.name,
+                        len(r.points),
+                        '%.1f' % (
+                            self._route_lengths[r.uid] / 1000.0
+                        )
+                    )
+                )
+
+        retained = [
+            iid for iid in new_ids
+            if iid in keep
+        ]
+
+        if set(self.tree.selection()) != set(retained):
+            self.tree.selection_set(retained)
+
         counts = {}
+
         for r in self.routes:
             counts[r.type] = counts.get(r.type, 0) + 1
-        self.count_var.set('%d routes (%d shown)   ' % (len(self.routes), len(rows)) +
-                           '  '.join('%s %d' % (t, n) for t, n in sorted(counts.items())))
+
+        scope = 'in map area' if self.area_mode() else 'shown'
+
+        self.count_var.set(
+            '%s routes (%s %s)   ' % (
+                format(len(self.routes), ','),
+                format(len(rows), ','),
+                scope
+            ) +
+            '  '.join(
+                '%s %d' % (t, n)
+                for t, n in sorted(counts.items())
+            )
+        )
+
+    def sync_area_list(self, m):
+        if not self.area_mode() or m is None:
+            return
+
+        key = (id(m), self.map_view(m))
+
+        if key == self._area_list_key:
+            return
+
+        self._area_list_key = key
+        keep = set(self.tree.selection())
+        rows = self.area_list(m)
+        self._area_routes = rows
+
+        old_ids = tuple(self.tree.get_children())
+        new_ids = tuple(str(r.uid) for r in rows)
+
+        if old_ids != new_ids:
+            self.populate_route_list(rows, keep)
+            self.on_select()
+
+            # The active viewport refresh will render
+            # immediately after synchronising the list.
+            if self._map_job is not None:
+                self.after_cancel(self._map_job)
+                self._map_job = None
+
+    def refresh_tree(self, select_uids=None):
+        if self._refresh_job:
+            self.after_cancel(self._refresh_job)
+
+        self._refresh_job = None
+
+        keep = (
+            {str(u) for u in select_uids}
+            if select_uids is not None
+            else set(self.tree.selection())
+        )
+
+        q = self.q_var.get().strip().lower()
+        tf = self.type_var.get()
+
+        rows = [
+            r for r in self.routes
+            if (tf == ALL_TYPES or r.type == tf)
+            and (
+                not q
+                or q in r.name.lower()
+                or q in (r.route_id or '').lower()
+            )
+        ]
+
+        self._route_lengths = {
+            r.uid: r.length_m()
+            for r in rows
+        }
+
+        keys = {
+            'type': lambda r: (
+                core.TYPE_TOKENS.index(r.type)
+                if r.type in core.TYPE_TOKENS else 99,
+                r.name.lower()
+            ),
+            'name': lambda r: r.name.lower(),
+            'pts': lambda r: len(r.points),
+            'km': lambda r: self._route_lengths[r.uid]
+        }
+
+        rows.sort(
+            key=keys[self.sort_col],
+            reverse=self.sort_rev
+        )
+
+        self._filtered_routes = rows
+
+        self._overview_index = [
+            (r, *overview_geometry(r.points))
+            for r in rows
+            if len(r.points) >= 2
+        ]
+
+        self._area_list_key = None
+        self._geo_cache = None
+        self.update_region_display()
+
+        m = self.browsing_map()
+
+        if self.area_mode():
+            rows = self.area_list(m)
+            self._area_routes = rows
+
+            if m is not None:
+                self._area_list_key = (
+                    id(m), self.map_view(m)
+                )
+
+        self.populate_route_list(rows, keep)
+
         if getattr(self, 'vessel_tab', None):
             self.vessel_tab.update_counts()
+
         self.on_select()
 
     def on_select(self):
@@ -1688,6 +2007,10 @@ class App(tk.Tk):
             self.sel_info.configure(text='%s\n%s  |  %d points  |  %.1f km%s' % (
                 ('%s — %s' % (r.route_id, r.name or '(Unnamed route)')), r.type, len(r.points), r.length_m() / 1000.0,
                 '  |  about %d min at %.0f kn' % (round(d / 60.0), t.speed * core.MS_TO_KNOTS) if d else ''))
+        elif len(sel) > MAX_OVERVIEW:
+            self.sel_info.configure(
+                text='%s routes selected | Map displays up to %d routes in the visible area. All selected routes remain available for bulk operations.'
+                % (format(len(sel), ','), MAX_OVERVIEW))
         else:
             self.sel_info.configure(text='%d routes selected  |  %.0f km in total' % (
                 len(sel), sum(r.length_m() for r in sel) / 1000.0))
@@ -1718,11 +2041,21 @@ class App(tk.Tk):
         except tk.TclError:
             return
         if idx < len(self.maps) and self.maps[idx] is not None:
-            self.render_map(self.maps[idx])
+            m = self.maps[idx]
+
+            self._active_map_widget = m
+            self._last_browse_map = m
+
+            if self.area_mode() and not self.draw_mode:
+                self.sync_area_list(m)
+
+            self.render_map(m)
 
     def clear_map_selection(self):
+        self.scope_var.set('Visible map area')
         self.tree.selection_remove(*self.tree.selection())
-        self.on_select()
+        self._area_list_key = None
+        self.refresh_tree()
 
     def map_view(self, m):
         scale = 2 ** round(m.zoom)
@@ -1736,19 +2069,30 @@ class App(tk.Tk):
         try:
             idx = self.nb.index(self.nb.select())
             m = self.maps[idx] if idx < len(self.maps) else None
-            if m is not None and not self.draw_mode and not self.tree.selection():
+            count = len(self.tree.selection())
+            if (m is not None and not self.draw_mode
+                    and (
+                        self.area_mode()
+                        or count == 0
+                        or count > MAX_OVERVIEW
+                    )):
                 view = self.map_view(m)
                 sample = (idx, view)
                 if sample == self._overview_pending and view != getattr(m, '_studio_view', None):
                     if self._map_job is None:
-                        self.render_map(m)
+                        if self.area_mode():
+                            self.sync_area_list(m)
+
+                        self.render_map(
+                            m, viewport_only=True
+                        )
                 self._overview_pending = sample
             else:
                 self._overview_pending = None
         finally:
             self.after(250, self.watch_map_view)
 
-    def render_map(self, m):
+    def render_map(self, m, viewport_only=False):
         m.delete_all_path()
         m.delete_all_marker()
         if self.draw_mode:
@@ -1761,10 +2105,82 @@ class App(tk.Tk):
         sel = self.selected_routes()
         view = self.map_view(m)
         m._studio_view = view
-        shown, total = (sel, len(sel)) if sel else overview_candidates(self._overview_index, view)
-        m._studio_routes = [(r, decimate(r.points) if sel else r.points) for r in shown]
+        large_selection = len(sel) > MAX_OVERVIEW
+        preserve = getattr(self, "_preserve_map_view", None) is m
+        self._preserve_map_view = None
+
+        selection_key = frozenset(r.uid for r in sel)
+        previous_key = getattr(m, '_studio_selection_key', None)
+        m._studio_selection_key = selection_key
+
+        fit_selection = (
+            bool(sel)
+            and not preserve
+            and not self.area_mode()
+            and not viewport_only
+            and selection_key != previous_key
+        )
+
+        if self.area_mode():
+            local, total = self.geographical_scan(m)
+            local_ids = {r.uid for r in local}
+
+            # Selected routes take priority, provided
+            # they intersect the current viewport.
+            priority = [
+                r for r in sel
+                if r.uid in local_ids
+            ][:MAX_OVERVIEW]
+
+            priority_ids = {r.uid for r in priority}
+
+            shown = (
+                priority +
+                [
+                    r for r in local
+                    if r.uid not in priority_ids
+                ]
+            )[:MAX_OVERVIEW]
+
+        elif large_selection:
+            selected_index = [
+                entry for entry in self._overview_index
+                if entry[0].uid in selection_key
+            ]
+
+            if fit_selection:
+                # The map fit is asynchronous. Use a bounded
+                # worldwide preview until the viewport settles.
+                candidate_view = (0.0, 0.0, 1.0, 1.0)
+            else:
+                candidate_view = view
+
+            shown, total = overview_candidates(
+                selected_index, candidate_view
+            )
+
+        elif sel:
+            shown, total = sel, len(sel)
+
+        else:
+            local, total = self.geographical_scan(m)
+            shown = local[:MAX_OVERVIEW]
+
+        m._studio_routes = [
+            (
+                r,
+                r.points
+                if len(sel) == 1 and r.uid in selection_key
+                else decimate(r.points)
+            )
+            for r in shown
+        ]
         for r, points in m._studio_routes:
-            m.set_path(points, color=core.type_colour(r.type), width=4 if sel else 2)
+            m.set_path(
+                points,
+                color=core.type_colour(r.type),
+                width=4 if r.uid in selection_key else 2
+            )
         if len(sel) == 1:
             a, b = sel[0].points[0], sel[0].points[-1]
             m.set_marker(a[0], a[1], text='start')
@@ -1777,16 +2193,48 @@ class App(tk.Tk):
                         m.set_marker(*pt, text=row['terminal_name'], marker_color_circle='green')
                         line = ws.berth_line(pt, row)
                         if line: m.set_path(line, color='blue', width=3)
-        preserve = getattr(self, "_preserve_map_view", None) is m
-        self._preserve_map_view = None
-        if sel and not preserve:
-            s = min(r.bounds()[0] for r in shown)
-            w = min(r.bounds()[1] for r in shown)
-            n = max(r.bounds()[2] for r in shown)
-            e = max(r.bounds()[3] for r in shown)
-            pad = max(0.02, (n - s) * 0.08, (e - w) * 0.08)
-            m.fit_bounding_box((n + pad, w - pad), (s - pad, e + pad))
-        if not sel:
+        if fit_selection:
+            bounds = [r.bounds() for r in sel]
+            s = min(b[0] for b in bounds)
+            w = min(b[1] for b in bounds)
+            n = max(b[2] for b in bounds)
+            e = max(b[3] for b in bounds)
+
+            from seatraffic_map_bounds import fit_route_bounds
+            fit_route_bounds(m, s, w, n, e)
+
+            if large_selection:
+                # Force a geographical refresh after fitting.
+                m._studio_view = None
+
+        if self.area_mode():
+            coverage = (
+                100.0 * len(shown) / total
+                if total else 0.0
+            )
+
+            message = (
+                'Map: %s of %s local routes drawn (%.1f%%)'
+                ' | %s selected'
+                % (
+                    format(len(shown), ','),
+                    format(total, ','),
+                    coverage,
+                    format(len(sel), ',')
+                )
+            )
+
+            if total > MAX_OVERVIEW:
+                message += ' | Zoom in for more detail'
+
+            self.status(message)
+
+        elif large_selection:
+            self.status(
+                'Map: %d of %d selected routes in this area | %s selected in total'
+                % (len(shown), total, format(len(sel), ','))
+            )
+        elif not sel:
             self.status('Map: %d of %d routes in this area%s' %
                         (len(shown), total, ' — zoom in for more detail' if total > MAX_OVERVIEW else ''))
 
@@ -1920,8 +2368,37 @@ class App(tk.Tk):
             self.draw_pts.append((round(coords[0], 7), round(coords[1], 7)))
             self.update_draw_label()
             self.schedule_maps()
-        elif m is not None and len(self.selected_routes()) != 1:
+        elif m is not None and (
+            len(self.selected_routes()) != 1
+            or self.area_mode()
+        ):
             hits = self.map_route_hits(coords, m)
+
+            current = self.selected_routes()
+
+            if self.area_mode() and len(current) == 1:
+                r = current[0]
+
+                if not hits or (
+                    len(hits) == 1
+                    and hits[0].uid == r.uid
+                ):
+                    i = min(
+                        range(len(r.points)),
+                        key=lambda i: ws.distance(
+                            coords, r.points[i]
+                        )
+                    )
+
+                    self._waypoint = (r.uid, i + 1)
+
+                    self.status(
+                        'Selected waypoint %d of %d — use Terminal to edit'
+                        % (i + 1, len(r.points))
+                    )
+
+                    return
+
             if len(hits) == 1:
                 self.select_map_route(hits[0], m)
             elif hits:
@@ -2351,7 +2828,13 @@ class App(tk.Tk):
         self.set_dirty(True)
         self.q_var.set('')
         self.type_var.set(ALL_TYPES)
-        self.refresh_tree(select_uids=[r.uid for r in self.routes[-total_added:]] if total_added else [])
+        imported_selection = (
+            [r.uid for r in self.routes[-total_added:]]
+            if total_added and not self.area_mode()
+            else []
+        )
+
+        self.refresh_tree(select_uids=imported_selection)
         self.status('Imported %d route(s), skipped %d.' % (total_added, total_skipped))
         if notes:
             messagebox.showwarning(APP_NAME, 'Imported %d route(s), skipped %d.\n\n%s' % (

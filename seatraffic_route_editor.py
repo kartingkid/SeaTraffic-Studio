@@ -95,7 +95,10 @@ class Editor:
         tag='RouteEditor'+str(id(self)); self.c.bindtags((tag,)+self.c.bindtags())
         for event,fn in [('<ButtonPress-1>',self.press),('<B1-Motion>',self.motion),('<ButtonRelease-1>',self.release),('<Button-3>',self.context)]: self.c.bind_class(tag,event,fn)
         self.win.bind('<Control-z>',lambda e:self.history()); self.win.bind('<Control-y>',lambda e:self.history(True)); self.win.bind('<Delete>',lambda e:self.delete()); self.win.protocol('WM_DELETE_WINDOW',self.cancel)
-        s,w,n,e=route.bounds(); self.m.fit_bounding_box((n+.002,w-.002),(s-.002,e+.002)); self.render()
+        from seatraffic_map_bounds import fit_route_bounds
+        s,w,n,e=route.bounds()
+        fit_route_bounds(self.m, s, w, n, e, minimum=.002, fraction=0)
+        self.render()
     def switch(self,osm,sat):
         self.mode.set('Satellite' if self.mode.get()=='OSM' else 'OSM'); self.m.set_tile_server(sat if self.mode.get()=='Satellite' else osm,max_zoom=18); self.render()
     def render(self):
