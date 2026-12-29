@@ -201,6 +201,7 @@ venv/
 /release_preparation/
 /dist/
 /build/
+/archive/
 
 # Local map exports and development resources
 
@@ -224,3 +225,25 @@ venv/
 /__pycache__/
 
 /osm_cache/
+
+# Personal Studio configuration
+/incoming_vessels/
+/deleted_regions/
+/visibility-preferences.conf
+/vessel_assignment_report.csv
+
+# Local development environment
+/.python-version
+/requirements-current.txt
+
+# Personal lighting configuration
+/lighting/enabled.json
+/lighting/profiles/*.json
+/lighting/navigation/*.json
+/lighting/navigation/configurations/
+/lighting/illumination/generated/
+/lighting/prepared/
+/lighting/retired/
+
+# Startup transaction directory
+/.studio-initialising/

@@ -1,0 +1,40 @@
+# Studio source and documentation: consistent Linux-friendly line endings.
+* text=auto
+.gitattributes text eol=lf
+.gitignore text eol=lf
+*.py text eol=lf
+*.sh text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+*.json text eol=lf
+*.csv text eol=lf
+*.conf text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+
+# X-Plane OBJ8 files may be text, but their exact bytes identify geometry
+# and lighting selections. Do not change their line endings on checkout.
+*.obj -text
+*.OBJ -text
+
+# Binary artwork, manual pages and documents.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.dds binary
+*.bmp binary
+*.tif binary
+*.tiff binary
+*.ico binary
+*.pdf binary
+*.zip binary
+*.gz binary
+*.xz binary
+*.kmz binary
+*.blend binary
+*.docx binary
+
+# Preserve every approved seed file byte for byte (including text).
+# In particular, lighting enablement may refer to a model's SHA-256.
+# -text does not prohibit normal text diffs in Git Cola.
+defaults/** -text !eol
