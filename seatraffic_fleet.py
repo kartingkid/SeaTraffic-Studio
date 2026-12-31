@@ -39,6 +39,8 @@ def safe_model(root, row):
     return p
 
 def supplied_defaults(model, ship):
+    # Sail is deliberately opt-in for funnel smoke, even if geometry matches.
+    if ship.get('category') == 'sail':return []
     data=json.loads(DEFAULTS.read_text(encoding='utf-8'))
     d=data.get(fingerprint(model))
     if d is None:return []
@@ -57,7 +59,7 @@ def missing_defaults(ships, root, existing, local=None):
     local=local or {}
     for ship in ships:
         sid=ship['ship_id']
-        if sid in occupied:continue
+        if sid in occupied or ship.get('category') == 'sail':continue
         model=safe_model(root,ship)
         key=fingerprint(model)
         rows=smoke.template_rows(local[key],sid) if key in local else supplied_defaults(model,ship)

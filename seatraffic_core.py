@@ -49,6 +49,7 @@ SHIP_TYPES = [
     ShipType('military','Military / naval vessel',10,  65, '#596b80'),
     ShipType('tug',     'Tug / harbour towage',    5,  15, '#a56a43'),
     ShipType('service', 'Service / workboat',      6,  20, '#7957b5'),
+    ShipType('sail',    'Sailing vessel',          4,  15, '#637d92'),
 ]
 TYPE_BY_TOKEN = OrderedDict((t.token, t) for t in SHIP_TYPES)
 TYPE_TOKENS = list(TYPE_BY_TOKEN)
@@ -1174,7 +1175,9 @@ def guess_type_from_name(name):
         (('service', 'workboat', 'pilotboat', 'patrolboat', 'offshore_supply', 'supply_vessel', 'rescueboat'), 'service'),
         (('container', 'cargo', 'freighter'), 'cargo'), (('tanker', 'lng'), 'tanker'),
         (('cruise', 'liner'), 'cruise'), (('ropax', 'ro_pax'), 'veh/big'),
-        (('ferry',), 'veh/med'), (('yacht', 'sailboat'), 'leisure')):
+        (('ferry',), 'veh/med'),
+        (('sailboat', 'sailing', 'sailingship', 'schooner', 'barque', 'ketch', 'brigantine', 'tall_ship'), 'sail'),
+        (('yacht',), 'leisure')):
         normal = re.sub(r'[^a-z0-9]+', '_', base)
         if any(re.search(r'(?<![a-z0-9])'+re.escape(w)+r'(?![a-z0-9])',normal) for w in words):
             return typ

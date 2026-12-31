@@ -140,7 +140,10 @@ def open_import(app, *, initial_category=None, paths=None, parent=None):
     parent=parent or app
     if paths is None:
         incoming=assets.incoming_directory(app)
-        try:incoming.mkdir(parents=True,exist_ok=True)
+        try:
+            incoming.mkdir(parents=True,exist_ok=True)
+            # Create the new incoming category on demand, without moving assets.
+            (incoming / assets.category_directory('sail')).mkdir(exist_ok=True)
         except OSError as exc:
             messagebox.showerror('Incoming vessel folder',str(exc),parent=parent);return []
         try:
@@ -215,7 +218,7 @@ def open_import(app, *, initial_category=None, paths=None, parent=None):
         try:app.vessel_tab.sync_route()
         except Exception as exc:
             messagebox.showwarning('Import complete','Vessels were registered, but the preview did not refresh: '+str(exc),parent=parent)
-        messagebox.showinfo('Import complete',f'{len(additions)} vessels registered locally with validated shared and individual wakes.\nCatalogue status: {"Enabled" if enabled else "Disabled"}.\nNext: review vessel details; assign to a route; deploy vessels and routes to X-Plane.\nKnown geometry receives smoke defaults automatically. Unknown geometry needs visual funnel positioning.\nOpen Vessel Lighting Manager for family recognition and activation.\nBackup: {backup}',parent=parent)
+        messagebox.showinfo('Import complete',f'{len(additions)} vessels registered locally with validated shared and individual wakes.\nCatalogue status: {"Enabled" if enabled else "Disabled"}.\nNext: review vessel details; assign to a route; deploy vessels and routes to X-Plane.\nKnown non-sailing geometry receives smoke defaults automatically. Sailing vessels have no automatic funnel smoke; configure manually if needed. Other unknown geometry needs visual funnel positioning.\nOpen Vessel Lighting Manager for family recognition and activation.\nBackup: {backup}',parent=parent)
         return additions
     except Exception as e:
         messagebox.showerror('Vessel import',str(e),parent=parent);return []
